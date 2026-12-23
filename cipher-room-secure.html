@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Cipher Room</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:#39ff88;font:16px/1.5 ui-monospace,Menlo,Consolas,monospace}
+main{max-width:640px;margin:auto;padding:20px}
+h1{margin:0 0 4px;text-shadow:0 0 12px #39ff88}
+p{color:#8fc9a4}
+label{display:block;margin-top:14px}
+input,textarea,button{font:inherit;color:#39ff88;background:#03100a;border:1px solid #1d7a43;border-radius:4px;padding:8px 12px}
+input,textarea{width:100%}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #39ff88;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#status{min-height:1.5em}
+.note{font-size:.88rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Cipher Room</h1>
+<p>Encrypt and decrypt messages with a shared room key.</p>
+
+<label for="key">Room key</label>
+<input id="key" type="password" autocomplete="new-password" spellcheck="false">
+<div class="row">
+<button id="show" type="button">Show key</button>
+<button id="gen" type="button">Generate key</button>
+<button id="copykey" type="button">Copy key</button>
+<button id="invite" type="button">Copy page link</button>
+</div>
+
+<label for="in">Message or CR~ code</label>
+<textarea id="in" rows="5" spellcheck="false"></textarea>
+<div class="row">
+<button id="enc" type="button">Encode</button>
+<button id="dec" type="button">Decode</button>
+</div>
+
+<label for="out">Result</label>
+<textarea id="out" rows="5" readonly spellcheck="false"></textarea>
+<div class="row">
+<button id="copy" type="button">Copy result</button>
+<button id="clear" type="button">Clear messages</button>
+<button id="clearall" type="button">Clear all</button>
+</div>
+<p id="status" role="status" aria-live="polite"></p>
+<p class="note">Security: send the room key separately from the page link and encrypted messages. The page link does not contain your key. Anyone who obtains both the encrypted message and its key can read it. Use a long, unique generated key and share it through a separate trusted channel.</p>
+<p class="note">New messages use CR~2~ format. Older CR~ messages can still be decoded.</p>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const ABC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const NEW_PREFIX = 'CR~2~';
+const LEGACY_PREFIX = 'CR~';
+const PBKDF2_ITERATIONS = 600000;
+const MAX_MESSAGE_CHARS = 1000000;
+const MAX_CODE_CHARS = 2000000;
+const say = t => $('status').textContent = t;
+const encoder = new TextEncoder();
+
+function toText(bytes) {
+  let bits = 0, v = 0, out = '';
+  for (const b of bytes) {
+    v = ((v << 8) | b) & 0xffff;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += ABC[(v >> bits) & 31];
+    }
+  }
+  if (bits) out += ABC[(v << (5 - bits)) & 31];
+  return out;
+}
+
+function toBytes(text) {
+  if (!text || !/^[A-Z2-7]+$/.test(text)) throw Error('Invalid encoded data.');
+  let bits = 0, v = 0;
+  const out = [];
+  for (const c of text) {
+    const i = ABC.indexOf(c);
+    v = ((v << 5) | i) & 0xffff;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((v >> bits) & 255);
+    }
+  }
+  // Reject non-canonical encodings with non-zero trailing padding bits.
+  if (bits && (v & ((1 << bits) - 1)) !== 0) throw Error('Invalid encoded data.');
+  return new Uint8Array(out);
+}
+
+async function derive(pass, salt, iterations) {
+  const base = await crypto.subtle.importKey(
+    'raw', encoder.encode(pass), 'PBKDF2', false, ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {name:'PBKDF2', salt, iterations, hash:'SHA-256'},
+    base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']
+  );
+}
+
+function requireCrypto() {
+  if (!globalThis.crypto?.subtle || !globalThis.crypto?.getRandomValues) {
+    throw Error('Secure cryptography is unavailable. Open this page in a current browser over HTTPS.');
+  }
+}
+
+function randomKey(length = 32) {
+  requireCrypto();
+  let result = '';
+  // Rejection sampling avoids modulo bias when mapping random bytes to 32 symbols.
+  while (result.length < length) {
+    const bytes = crypto.getRandomValues(new Uint8Array(64));
+    for (const b of bytes) {
+      if (b < 224) result += ABC[b % 32];
+      if (result.length === length) break;
+    }
+  }
+  return result;
+}
+
+function pack(salt, iv, ciphertext) {
+  const all = new Uint8Array(salt.length + iv.length + ciphertext.length);
+  all.set(salt, 0);
+  all.set(iv, salt.length);
+  all.set(ciphertext, salt.length + iv.length);
+  return all;
+}
+
+$('enc').onclick = async () => {
+  const pass = $('key').value;
+  const msg = $('in').value;
+  $('out').value = '';
+  if (!pass || !msg) return say('Enter a room key and a message.');
+  if (msg.length > MAX_MESSAGE_CHARS) return say('Message is too long.');
+  try {
+    requireCrypto();
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await derive(pass, salt, PBKDF2_ITERATIONS);
+    const data = await crypto.subtle.encrypt(
+      {name:'AES-GCM', iv, additionalData:encoder.encode('Cipher Room v2')},
+      key, encoder.encode(msg)
+    );
+    $('out').value = NEW_PREFIX + toText(pack(salt, iv, new Uint8Array(data)));
+    say('Encrypted successfully.');
+  } catch (e) {
+    say(e.message || 'Encryption failed.');
+  }
+};
+
+$('dec').onclick = async () => {
+  const pass = $('key').value;
+  const raw = $('in').value.replace(/\s/g, '').toUpperCase();
+  $('out').value = '';
+  if (!pass || !raw) return say('Enter the room key and paste a CR~ code.');
+  if (raw.length > MAX_CODE_CHARS) return say('Encrypted message is too long.');
+  try {
+    requireCrypto();
+    let encoded, isV2;
+    if (raw.startsWith(NEW_PREFIX)) {
+      encoded = raw.slice(NEW_PREFIX.length);
+      isV2 = true;
+    } else if (raw.startsWith(LEGACY_PREFIX)) {
+      encoded = raw.slice(LEGACY_PREFIX.length);
+      isV2 = false;
+    } else {
+      throw Error('Unrecognized Cipher Room format.');
+    }
+    const bytes = toBytes(encoded);
+    const minLength = 16 + 12 + 16; // salt + IV + AES-GCM tag
+    if (bytes.length < minLength) throw Error('Encrypted message is incomplete.');
+    const salt = bytes.slice(0, 16);
+    const iv = bytes.slice(16, 28);
+    const ciphertext = bytes.slice(28);
+    const iterations = isV2 ? PBKDF2_ITERATIONS : 200000;
+    const key = await derive(pass, salt, iterations);
+    const algorithm = isV2
+      ? {name:'AES-GCM', iv, additionalData:encoder.encode('Cipher Room v2')}
+      : {name:'AES-GCM', iv};
+    const clear = await crypto.subtle.decrypt(algorithm, key, ciphertext);
+    $('out').value = new TextDecoder('utf-8', {fatal:true}).decode(clear);
+    say(isV2 ? 'Message decrypted.' : 'Older message decrypted.');
+  } catch {
+    say('Wrong key, damaged code, or unsupported message.');
+  }
+};
+
+async function copy(text, done) {
+  if (!text) return say('Nothing to copy yet.');
+  try {
+    if (!navigator.clipboard?.writeText) throw Error();
+    await navigator.clipboard.writeText(text);
+    say(done);
+  } catch {
+    say('Copying was blocked. Select the text and copy it yourself.');
+  }
+}
+
+$('show').onclick = () => {
+  const hidden = $('key').type === 'password';
+  $('key').type = hidden ? 'text' : 'password';
+  $('show').textContent = hidden ? 'Hide key' : 'Show key';
+};
+
+$('gen').onclick = () => {
+  try {
+    $('key').value = randomKey();
+    say('Strong random key generated. Share it separately from the message.');
+  } catch (e) {
+    say(e.message);
+  }
+};
+
+$('copykey').onclick = () => copy($('key').value, 'Key copied.');
+$('invite').onclick = () => {
+  if (!location.protocol.startsWith('http')) {
+    return say('Host this page online to copy its page link.');
+  }
+  // Deliberately excludes the room key. Share the key separately.
+  copy(location.href.split('#')[0], 'Page link copied. Remember to share the room key separately.');
+};
+$('copy').onclick = () => copy($('out').value, 'Result copied.');
+$('clear').onclick = () => {
+  $('in').value = '';
+  $('out').value = '';
+  say('Messages cleared.');
+};
+$('clearall').onclick = () => {
+  $('key').value = '';
+  $('in').value = '';
+  $('out').value = '';
+  $('key').type = 'password';
+  $('show').textContent = 'Show key';
+  say('Key and messages cleared from the page.');
+};
+
+// Do not import room keys from URL fragments. Older invite links may have exposed them.
+if (location.hash.includes('key=')) {
+  history.replaceState(null, '', location.pathname + location.search);
+  say('An old key-containing invite link was detected. Its key was not loaded; enter the key separately.');
+}
+</script>
+</body>
+</html>
